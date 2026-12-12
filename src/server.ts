@@ -3,6 +3,7 @@ import { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { docs_v1 } from "googleapis";
 import { DriveClient, DriveAPIError } from "./client.js";
+import type { DownloadOptions } from "./download.js";
 import { SheetsClient, FormatOptions } from "./sheets-client.js";
 import {
   DocListPreset,
@@ -959,7 +960,7 @@ export function createServer(
     "Read the content of a file from Google Drive. " +
       "Google Docs are exported as Markdown, Sheets as CSV (first sheet), " +
       "Slides as plain text. Other text files are read directly. " +
-      "Binary files return an error with a link to open in browser.",
+      "Use gdrive_download_file to save original files locally, including videos and images.",
     {
       file_id: z.string().describe("Google Drive file ID"),
       max_chars: z
@@ -1052,6 +1053,46 @@ export function createServer(
           order_by,
         );
         return jsonResult(result);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // ── Local file writes ──────────────────────────────────────────────
+
+  server.tool(
+    "gdrive_download_file",
+    "Save a file on the MCP server machine in GDRIVE_DOWNLOAD_DIR (default ~/Downloads). " +
+      "Downloads videos, PDFs and other uploaded files unchanged. Exports Docs, Sheets, Slides " +
+      "and Drawings as DOCX, XLSX, PPTX and PNG. Returns the absolute path and byte count. " +
+      "Choose another filename if the destination already exists.",
+    {
+      file_id: z.string().trim().min(1).describe("Google Drive file or shortcut ID"),
+      filename: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Single filename without a directory. Defaults to the Drive target's name."),
+    },
+    {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    async ({ file_id, filename }, extra) => {
+      try {
+        const progressToken = extra._meta?.progressToken;
+        const options: DownloadOptions = { filename, signal: extra.signal };
+        if (progressToken !== undefined) {
+          options.onProgress = (progress, total) =>
+            extra.sendNotification({
+              method: "notifications/progress",
+              params: { progressToken, progress, total },
+            });
+        }
+        return jsonResult(await driveClient.downloadFile(file_id, options));
       } catch (err) {
         return errorResult(err);
       }

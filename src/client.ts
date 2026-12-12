@@ -1,11 +1,31 @@
 import { google, drive_v3 } from "googleapis";
 import { OAuth2Client } from "google-auth-library";
 import { GaxiosError } from "gaxios";
+import { saveDownload, type DownloadOptions } from "./download.js";
 
 const FILE_FIELDS =
   "id, name, mimeType, size, modifiedTime, createdTime, owners, parents, webViewLink, description, starred, trashed, shortcutDetails(targetId, targetMimeType)";
 
 const LIST_FIELDS = `nextPageToken, files(${FILE_FIELDS})`;
+
+const DOWNLOAD_FIELDS =
+  "id,name,mimeType,size,sha256Checksum,capabilities(canDownload),shortcutDetails(targetId)";
+
+const DOWNLOAD_EXPORTS: Record<string, { mimeType: string; extension: string }> = {
+  "application/vnd.google-apps.document": {
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    extension: ".docx",
+  },
+  "application/vnd.google-apps.spreadsheet": {
+    mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    extension: ".xlsx",
+  },
+  "application/vnd.google-apps.presentation": {
+    mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    extension: ".pptx",
+  },
+  "application/vnd.google-apps.drawing": { mimeType: "image/png", extension: ".png" },
+};
 
 const GOOGLE_EXPORT_MAP: Record<string, string> = {
   "application/vnd.google-apps.document": "text/markdown",
@@ -152,6 +172,14 @@ function extractApiErrorDetail(err: GaxiosError): string | undefined {
   return undefined;
 }
 
+function isExportTooLarge(err: unknown): boolean {
+  if (!(err instanceof GaxiosError)) return false;
+  // Gaxios can return the error body as a string for streaming requests.
+  return /exportSizeLimitExceeded|too large for export/i.test(
+    `${err.message} ${extractApiErrorDetail(err) ?? ""}`,
+  );
+}
+
 export class DriveClient {
   private drive: drive_v3.Drive;
 
@@ -220,10 +248,82 @@ export class DriveClient {
       return this.downloadTextFile(fileId, meta.mimeType, maxChars);
     }
 
+    if (meta.mimeType === "application/vnd.google-apps.folder") {
+      throw new DriveAPIError("Use gdrive_list_files to inspect the contents of a folder.");
+    }
+    if (meta.mimeType.startsWith("application/vnd.google-apps.")) {
+      throw new DriveAPIError(`Unsupported Google Workspace type (${meta.mimeType}). Use gdrive_get_file for metadata.`);
+    }
+
     throw new DriveAPIError(
       `Cannot read binary file (${meta.mimeType}). ` +
-        `Use gdrive_get_file for metadata, or open in browser: ${meta.webViewLink ?? "N/A"}`,
+        "Use gdrive_download_file to save it locally or gdrive_get_file for metadata." +
+        (meta.webViewLink ? ` Open in browser: ${meta.webViewLink}` : ""),
     );
+  }
+
+  async downloadFile(fileId: string, options: DownloadOptions = {}) {
+    const { signal } = options;
+    try {
+      const visited = new Set<string>();
+      let file: drive_v3.Schema$File;
+      while (true) {
+        signal?.throwIfAborted();
+        if (visited.has(fileId)) throw new DriveAPIError("Circular Drive shortcut.");
+        visited.add(fileId);
+        const response = await this.drive.files.get(
+          { fileId, fields: DOWNLOAD_FIELDS, supportsAllDrives: true },
+          { signal },
+        );
+        file = response.data;
+        if (file.mimeType !== "application/vnd.google-apps.shortcut") break;
+        const target = file.shortcutDetails?.targetId;
+        if (!target) throw new DriveAPIError("Shortcut target not available.");
+        fileId = target;
+      }
+
+      if (!file.name || !file.mimeType) {
+        throw new DriveAPIError("Drive did not return the file name and MIME type.");
+      }
+      if (file.mimeType === "application/vnd.google-apps.folder") {
+        throw new DriveAPIError("Cannot download a folder. Use gdrive_list_files to select a file.");
+      }
+      const format = DOWNLOAD_EXPORTS[file.mimeType];
+      if (!format && file.mimeType.startsWith("application/vnd.google-apps.")) {
+        throw new DriveAPIError(`Unsupported Google Workspace download type (${file.mimeType}).`);
+      }
+      if (file.capabilities?.canDownload === false) {
+        throw new DriveAPIError("Google Drive does not allow this account to download the file.", 403);
+      }
+
+      const mimeType = format?.mimeType ?? file.mimeType;
+      const streamOptions = { responseType: "stream" as const, signal };
+      const saved = await saveDownload(
+        {
+          name: file.name,
+          extension: format?.extension,
+          // Workspace metadata describes the native document, not its exported bytes.
+          size: format ? undefined : file.size,
+          sha256Checksum: format ? undefined : file.sha256Checksum,
+          openStream: async () => {
+            const response = format
+              ? await this.drive.files.export({ fileId, mimeType }, streamOptions)
+              : await this.drive.files.get(
+                  { fileId, alt: "media", supportsAllDrives: true },
+                  streamOptions,
+                );
+            return response.data;
+          },
+        },
+        options,
+      );
+      return { fileId, mimeType, ...saved };
+    } catch (err) {
+      if (isExportTooLarge(err)) {
+        throw new DriveAPIError("Google Drive limits Workspace exports to 10 MB.");
+      }
+      handleApiError(err);
+    }
   }
 
   async listFiles(
@@ -265,7 +365,7 @@ export class DriveClient {
 
       if (exportMime === "image/png") {
         return {
-          content: `[Drawing exported as PNG — binary content not shown. Use gdrive_get_file for metadata.]`,
+          content: `[Drawing exported as PNG — binary content not shown. Use gdrive_download_file to save it locally.]`,
           mimeType: exportMime,
           truncated: false,
         };
@@ -285,10 +385,7 @@ export class DriveClient {
 
       return { content: text, mimeType: exportMime, truncated };
     } catch (err) {
-      if (
-        err instanceof GaxiosError &&
-        err.message?.includes("too large for export")
-      ) {
+      if (isExportTooLarge(err)) {
         throw new DriveAPIError(
           "File too large for export (Google limits exports to 10 MB). " +
             "Use gdrive_get_file for metadata and open in browser.",

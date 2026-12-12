@@ -9,6 +9,7 @@ function makeMockDriveClient(): DriveClient {
     search: vi.fn(),
     getFile: vi.fn(),
     readFile: vi.fn(),
+    downloadFile: vi.fn(),
     listFiles: vi.fn(),
   } as unknown as DriveClient;
 }
@@ -64,15 +65,16 @@ function getTools(server: ReturnType<typeof createServer>) {
 // ── Tool registration ────────────────────────────────────────────────
 
 describe("createServer — tool registration", () => {
-  it("registers all 34 tools", () => {
+  it("registers all 35 tools", () => {
     const { server } = makeServer();
     const names = Object.keys(getTools(server));
 
-    expect(names).toHaveLength(34);
+    expect(names).toHaveLength(35);
     for (const name of [
       "gdrive_search",
       "gdrive_get_file",
       "gdrive_read_file",
+      "gdrive_download_file",
       "gdrive_list_files",
       "gdrive_get_spreadsheet_info",
       "gdrive_get_sheet_values",
@@ -134,6 +136,7 @@ describe("createServer — tool registration", () => {
       { readOnly: boolean; destructive: boolean; idempotent: boolean }
     > = {
       gdrive_create_sheet: { readOnly: false, destructive: false, idempotent: false },
+      gdrive_download_file: { readOnly: false, destructive: false, idempotent: true },
       gdrive_update_sheet: { readOnly: false, destructive: true, idempotent: true },
       gdrive_append_sheet: { readOnly: false, destructive: false, idempotent: false },
       gdrive_clear_values: { readOnly: false, destructive: true, idempotent: true },
@@ -167,6 +170,62 @@ describe("createServer — tool registration", () => {
       expect(ann?.idempotentHint, `${name} idempotentHint`).toBe(exp.idempotent);
       expect(ann?.openWorldHint, `${name} openWorldHint`).toBe(true);
     }
+  });
+});
+
+describe("gdrive_download_file", () => {
+  it("passes filename and abort signal and reports progress token 0", async () => {
+    const { server, drive } = makeServer();
+    const tools = getTools(server);
+    const sendNotification = vi.fn();
+    const saved = { fileId: "f1", path: "/tmp/file.png", mimeType: "image/png", bytesWritten: 30 };
+    vi.mocked(drive.downloadFile).mockImplementation(
+      async (_fileId, options) => {
+        await options?.onProgress?.(12, 30);
+        return saved;
+      },
+    );
+    const controller = new AbortController();
+    const result = await tools.gdrive_download_file.handler(
+      { file_id: "f1", filename: "file.png" },
+      { signal: controller.signal, _meta: { progressToken: 0 }, sendNotification },
+    );
+    expect(drive.downloadFile).toHaveBeenCalledWith("f1", expect.objectContaining({
+      filename: "file.png",
+      signal: controller.signal,
+      onProgress: expect.any(Function),
+    }));
+    expect(sendNotification).toHaveBeenCalledWith({
+      method: "notifications/progress",
+      params: { progressToken: 0, progress: 12, total: 30 },
+    });
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.content[0].text)).toEqual(saved);
+  });
+
+  it("omits progress callback without a token and returns client errors", async () => {
+    const { server, drive } = makeServer();
+    const tools = getTools(server);
+    const download = vi.mocked(drive.downloadFile).mockRejectedValue(new Error("download failed"));
+    const failed = await tools.gdrive_download_file.handler({ file_id: "f1" }, {});
+    expect(failed.isError).toBe(true);
+    expect(failed.content[0].text).toContain("download failed");
+    expect(download.mock.calls[0][1]).not.toHaveProperty("onProgress");
+  });
+
+  it("does not grant spreadsheet write access", async () => {
+    const { server, drive, sheets } = makeServer();
+    const tools = getTools(server);
+    vi.mocked(drive.downloadFile).mockResolvedValue({
+      fileId: "s1", path: "/tmp/sheet.xlsx", bytesWritten: 1,
+      mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    });
+    await tools.gdrive_download_file.handler({ file_id: "s1" }, {});
+    const result = await tools.gdrive_clear_values.handler(
+      { spreadsheet_id: "s1", range: "Sheet1!A1" }, {},
+    );
+    expect(result.isError).toBe(true);
+    expect(sheets.clearValues).not.toHaveBeenCalled();
   });
 });
 

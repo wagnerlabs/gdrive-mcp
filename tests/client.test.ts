@@ -183,7 +183,7 @@ describe("DriveClient.readFile", () => {
     expect(result.content).toBe("console.log('hi');");
   });
 
-  it("throws for binary files", async () => {
+  it("directs binary reads to the local download tool without fetching the bytes", async () => {
     const mockDrive = makeMockDrive();
     mockDrive.files.get.mockResolvedValue({
       data: {
@@ -195,8 +195,8 @@ describe("DriveClient.readFile", () => {
     });
     const client = makeClient(mockDrive);
 
-    await expect(client.readFile("f1")).rejects.toThrow(DriveAPIError);
-    await expect(client.readFile("f1")).rejects.toThrow(/binary file/i);
+    await expect(client.readFile("f1")).rejects.toThrow(/binary file.*gdrive_download_file/i);
+    expect(mockDrive.files.get).toHaveBeenCalledTimes(1);
   });
 
   it("truncates content exceeding max_chars", async () => {
@@ -226,6 +226,7 @@ describe("DriveClient.readFile", () => {
 
     expect(result.mimeType).toBe("image/png");
     expect(result.content).toContain("Drawing exported as PNG");
+    expect(result.content).toContain("gdrive_download_file");
   });
 });
 

@@ -81,6 +81,39 @@ Add to `claude_desktop_config.json`:
 | `gdrive_get_document_info` | Get Google Docs metadata and optional tab-scoped structured content |
 | `gdrive_get_document_content` | Read a Docs tab as paginated, revision-bound paragraphs and native table blocks |
 
+### Downloading files
+
+| Tool | Description | Destructive | Idempotent |
+|------|-------------|:-----------:|:----------:|
+| `gdrive_download_file` | Save a Drive file or Workspace export on the MCP server machine | No | Yes |
+
+Use `gdrive_search` or `gdrive_list_files` to find a file ID. Pass it to `gdrive_download_file` to save a copy in `~/Downloads` on the computer running the MCP server. To change the folder, set `GDRIVE_DOWNLOAD_DIR` to an absolute path in the server environment. The server creates the directory if needed.
+
+For example, an agent can save a video under a new name with these arguments.
+
+```json
+{
+  "file_id": "FILE_ID",
+  "filename": "meeting-recording.mp4"
+}
+```
+
+The result tells the agent where to find the completed file.
+
+```json
+{
+  "fileId": "FILE_ID",
+  "path": "/Users/example/Downloads/meeting-recording.mp4",
+  "mimeType": "video/mp4",
+  "bytesWritten": 4821093
+}
+```
+
+- Omit `filename` to use the original name. Shortcuts resolve to the target's name and ID. If the name contains a path separator or already exists locally, supply a different, single filename.
+- Uploaded files stream to disk with no tool-imposed size limit. The server checks the byte count and SHA-256 when Drive provides them and publishes the file without overwriting existing entries.
+- Workspace exports receive the appropriate extension, including when a filename is supplied. Google's [export limit](https://developers.google.com/workspace/drive/api/guides/manage-downloads) is 10 MB.
+- Clients can request progress in bytes and cancel an active transfer. For long videos, allow enough time in the MCP client's tool timeout. The destination filesystem must support hard links for atomic publication.
+
 ### Write tools
 
 #### Sheets
@@ -128,16 +161,14 @@ When writing cell values (`gdrive_update_sheet`, `gdrive_append_sheet`), the `va
 
 ### File format handling
 
-When reading files with `gdrive_read_file`, Google Workspace documents are automatically exported:
-
-| Source format | Exported as |
-|---------------|-------------|
-| Google Docs | Markdown |
-| Google Sheets | CSV (first sheet only) |
-| Google Slides | Plain text |
-| Google Drawings | PNG (metadata only) |
-| Text files (`.txt`, `.json`, `.js`, etc.) | Read directly as UTF-8 |
-| Binary files (images, PDFs, etc.) | Returns metadata with browser link |
+| Source format | `gdrive_read_file` in chat | `gdrive_download_file` on disk |
+|---------------|-----------------------------|----------------------------------|
+| Google Docs | Markdown | Word (`.docx`) |
+| Google Sheets | CSV (first sheet only) | Excel workbook (`.xlsx`) |
+| Google Slides | Plain text | PowerPoint (`.pptx`) |
+| Google Drawings | Placeholder | PNG (`.png`) |
+| Uploaded text files | UTF-8 text | Original file |
+| Uploaded videos, images, PDFs and other binaries | Error with download guidance | Original file |
 
 For full spreadsheet access, use `gdrive_get_spreadsheet_info` to discover tabs and `gdrive_get_sheet_values` to read an exact bounded range. The returned rectangular `values` array can be passed directly as `expected_current_values` to `gdrive_update_sheet`.
 
@@ -151,7 +182,7 @@ The server applies several layers of protection for both Docs and Sheets, with D
 
 ### 1. Per-tool MCP annotations
 
-Each tool declares its safety characteristics via [MCP tool annotations](https://modelcontextprotocol.io/specification/2025-03-26/server/tools#annotations), so MCP clients can prompt the user appropriately before executing destructive operations. See the annotations in the tools tables above.
+Each tool declares its safety characteristics via [MCP tool annotations](https://modelcontextprotocol.io/specification/2025-03-26/server/tools#annotations), so MCP clients can prompt the user appropriately before executing operations. Local downloads are annotated as non-destructive and idempotent. They write only to the configured download directory and never overwrite an existing file. Downloading does not satisfy the read-before-write guard for spreadsheet or document edits.
 
 ### 2. Read-before-write guard
 
@@ -215,12 +246,13 @@ Edits made via the Docs and Sheets APIs appear in Google Workspace version histo
 
 ## Configuration
 
-Credential paths can be customized via environment variables:
+Set these environment variables on the MCP server to customize local paths.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `GDRIVE_OAUTH_PATH` | `credentials/gcp-oauth.keys.json` | Path to OAuth client secret |
 | `GDRIVE_CREDENTIALS_PATH` | `credentials/.gdrive-server-credentials.json` | Path to saved token |
+| `GDRIVE_DOWNLOAD_DIR` | `~/Downloads` | Absolute destination directory for downloaded files on the MCP server machine |
 
 ## Upgrading
 
