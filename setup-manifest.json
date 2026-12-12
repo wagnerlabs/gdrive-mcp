@@ -24,7 +24,7 @@
     "project_create": "https://console.cloud.google.com/projectcreate",
     "api_library": "https://console.cloud.google.com/apis/library/{api_id}",
     "oauth_consent": "https://console.cloud.google.com/auth/overview",
-    "oauth_client_create": "https://console.cloud.google.com/apis/credentials/oauthclient",
+    "oauth_clients": "https://console.cloud.google.com/auth/clients",
     "credentials_list": "https://console.cloud.google.com/apis/credentials"
   },
   "migrations": [

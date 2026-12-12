@@ -4,7 +4,7 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 
 parse_flags "$@"
@@ -30,69 +30,55 @@ main() {
   # 3. Resolve credential paths
   # -----------------------------------------------------------------------
   resolve_credential_paths
+  ensure_google_access
+  write_sidecar "$MANIFEST_SETUP_VERSION" "true" "false"
+  print_mcp_config
+  printf "\n"
+  success "Setup complete! Add the MCP server config above to your preferred client."
+}
 
-  # -----------------------------------------------------------------------
-  # 4. Google Cloud Console walkthrough (skip if OAuth keyfile exists)
-  # -----------------------------------------------------------------------
+ensure_google_access() {
+  if [[ -f "$CREDENTIALS_FILE" ]]; then
+    if [[ "$DRY_RUN" == true ]]; then
+      info "[dry-run] Would check the saved sign-in and skip the following steps if it has all required permissions."
+    elif node "$REPO_ROOT/dist/index.js" auth --check; then
+      success "Your saved Google sign-in has the required permissions. No further sign-in is needed."
+      return
+    else
+      warn "Could not verify all required permissions for the saved sign-in. Continuing with setup."
+    fi
+  fi
+
   if [[ -f "$OAUTH_KEYFILE" ]]; then
     success "OAuth keyfile found at $OAUTH_KEYFILE -- skipping Cloud Console walkthrough."
   else
     cloud_console_walkthrough
   fi
 
-  # -----------------------------------------------------------------------
-  # 5. Run auth
-  # -----------------------------------------------------------------------
   step "Authenticating with Google"
+  info "This server requests access to view and change files in Drive, Sheets and Docs."
+  info "Google may show only some permissions. Setup checks all three after sign-in."
   if [[ "$DRY_RUN" == true ]]; then
     info "[dry-run] Would run: node \"$REPO_ROOT/dist/index.js\" auth"
-  else
-    if node "$REPO_ROOT/dist/index.js" auth; then
-      success "Authentication complete!"
-    else
-      error "Authentication failed."
-      info "You can retry later with: node \"$REPO_ROOT/dist/index.js\" auth"
-      exit 1
-    fi
+  elif ! node "$REPO_ROOT/dist/index.js" auth; then
+    error "Authentication failed."
+    info "You can retry later with: node \"$REPO_ROOT/dist/index.js\" auth"
+    exit 1
   fi
+}
 
-  # -----------------------------------------------------------------------
-  # 6. Write sidecar
-  # -----------------------------------------------------------------------
-  write_sidecar "$MANIFEST_SETUP_VERSION" "true" "false"
-
-  # -----------------------------------------------------------------------
-  # 7. Print MCP client config
-  # -----------------------------------------------------------------------
-  print_mcp_config
-
-  # -----------------------------------------------------------------------
-  # Done
-  # -----------------------------------------------------------------------
-  printf "\n"
-  success "Setup complete! Add the MCP server config above to your preferred client."
+import_oauth_client() {
+  _node "$SCRIPT_DIR/import-client.mjs" "$1" "$OAUTH_KEYFILE" "$GCP_PROJECT_ID"
 }
 
 cloud_console_walkthrough() {
-  step "Google Cloud Console setup"
-  info "We'll walk you through creating a Google Cloud project and OAuth credentials."
-  info "Each step opens a browser link. Follow the instructions, then come back here."
+  local url input
+  step "Step 1: Choose your Google Cloud project"
+  ask_gcp_project install
+  if [[ -f "$OAUTH_KEYFILE" ]]; then return; fi
 
-  # a. Ask for GCP project
-  ask_gcp_project
-
-  # b. Create or select project
-  step "Step 1: Create or select a Google Cloud project"
-  info "If you already have a project, you can skip this step."
-  local url
-  url=$(build_console_url "project_create")
-  info "Link: $url"
-  open_url "$url"
-  wait_for_enter
-
-  # c. Enable required APIs
   step "Step 2: Enable required APIs"
-  info "Enable each of the following APIs in your project:"
+  info "Click Enable on each API page that offers it. If you see Manage, the API is already enabled."
   printf "\n"
   while IFS=$'\t' read -r api_id api_name; do
     local api_url
@@ -107,23 +93,22 @@ cloud_console_walkthrough() {
   " "$MANIFEST_JSON")
   wait_for_enter "Press Enter after enabling all APIs..."
 
-  # d. Configure OAuth consent screen
-  step "Step 3: Configure the OAuth consent screen"
-  info "1. Click 'Get started'"
-  info "2. App name: gdrive-mcp"
-  info "3. User support email: select your email"
-  info "4. Audience: Internal (Workspace) or External (personal Gmail)"
-  info "5. Contact email: your email"
-  info "6. Finish and create"
+  step "Step 3: Check Google Auth Platform"
   url=$(build_console_url "oauth_consent")
   info "Link: $url"
   open_url "$url"
-  wait_for_enter
+  info "If OAuth Overview shows metrics, your app is already configured. Press Enter to continue to Data Access."
+  if prompt_yes_no "Does Google show a 'Get started' button?" n; then
+    info "1. Click 'Get started' and enter gdrive-mcp as the app name."
+    info "2. Choose a support email."
+    info "3. Choose Internal for use within your Workspace organization, or External for other accounts."
+    info "4. Enter a contact email, review the terms and finish creating the app."
+    info "5. For an External app in Testing, add your sign-in account under Audience > Test users."
+    wait_for_enter "Press Enter after configuring the app..."
+  fi
 
-  # e. Add required scopes
-  step "Step 4: Add required scopes"
-  info "In the left sidebar, go to 'Data Access', then click 'Add or remove scopes'."
-  info "Add these scopes:"
+  step "Step 4: Check required scopes"
+  info "Open Data Access in the left sidebar. Check for these scopes across all sections."
   printf "\n"
   while read -r scope; do
     info "  $scope"
@@ -132,38 +117,33 @@ cloud_console_walkthrough() {
     m.required_scopes.forEach(s => console.log(s));
   " "$MANIFEST_JSON")
   printf "\n"
-  info "Save when done."
-  wait_for_enter
+  info "If any are missing, use 'Add or remove scopes' to add them, then update and save."
+  wait_for_enter "Press Enter when the scopes are present..."
 
-  # f. Create OAuth Desktop client
-  step "Step 5: Create an OAuth Desktop client"
-  info "1. Application type: Desktop app"
-  info "2. Name: gdrive-mcp"
-  info "3. Click 'Create'"
-  url=$(build_console_url "oauth_client_create")
+  step "Step 5: Choose a Desktop OAuth client"
+  url=$(build_console_url "oauth_clients")
   info "Link: $url"
   open_url "$url"
-  wait_for_enter
+  info "If you have a Desktop client's original JSON, use that file in Step 6."
+  info "If the JSON is unavailable or you want a separate client for this computer, leave existing clients alone."
+  info "To create a new client, choose Create client > Desktop app and give it a name such as gdrive-mcp Studio."
+  info "  Select 'Use this client for an AI-powered agent' if offered, then click Create."
+  info "  Click Download JSON before closing the creation dialog. You may only get one chance."
 
-  # g. Download and place keyfile
-  step "Step 6: Download the OAuth client JSON"
-  info "Download the JSON file and save it to:"
+  step "Step 6: Save the Desktop client JSON"
+  info "Paste the path to the downloaded JSON to copy it here, or press Enter if you already saved it here."
   info "  $OAUTH_KEYFILE"
-  printf "\n"
-
+  if [[ "$DRY_RUN" == true ]]; then
+    info "[dry-run] Would check the Desktop client JSON before signing in."
+    return
+  fi
   while true; do
-    wait_for_enter "Press Enter after saving the file..."
-    if [[ "$DRY_RUN" == true ]]; then
-      info "[dry-run] Skipping file existence check."
-      break
-    fi
-    if [[ -f "$OAUTH_KEYFILE" ]]; then
-      success "OAuth keyfile found!"
-      break
-    fi
-    warn "File not found at: $OAUTH_KEYFILE"
-    info "Please download the JSON and save it to that path."
+    printf "  JSON file path > "
+    read_prompt input || return 1
+    if import_oauth_client "${input:-$OAUTH_KEYFILE}"; then return; fi
   done
 }
 
-main
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main
+fi

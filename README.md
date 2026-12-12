@@ -14,7 +14,17 @@ cd gdrive-mcp
 ./scripts/install.sh
 ```
 
-The setup script installs dependencies, builds the project, and walks you through creating a Google Cloud project, enabling APIs, configuring OAuth, and authenticating. It prints ready-to-copy MCP client config at the end. Run with `--dry-run` to preview without side effects:
+The installer builds the server and checks whether your saved Google sign-in still grants Drive, Sheets, and Docs access. If it does, setup skips the browser steps and prints the MCP client configuration.
+
+If you need to sign in, the installer reuses the configured OAuth client JSON when available. Otherwise, choose one of these options at the first prompt.
+
+- **Existing Desktop client JSON** — Paste the path to the original downloaded file. Setup copies it to the configured OAuth path and skips the Cloud Console walkthrough. Keep the file contents private.
+- **Existing project** — Paste the project’s Google Cloud Console URL or the **Project ID** shown on the Welcome page. The ID follows `project=` in the address bar and can differ from the name in the header.
+- **New project** — Type `new`, create the project, then paste its ID or Console URL.
+
+If OAuth Overview already shows metrics, press Enter to continue to Data Access. Choose **Get started** only when Google offers it. On a second computer, you can reuse the original Desktop client JSON or create another Desktop client in the same project. [Download the JSON before closing the creation dialog](https://support.google.com/cloud/answer/15544987?hl=en). Leave clients used by other computers in place.
+
+Run the following command to preview setup without opening the browser or checking your Google account.
 
 ```bash
 ./scripts/install.sh --dry-run

@@ -2,6 +2,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as fs from "fs/promises";
 import * as path from "path";
 
+const required = ["drive", "spreadsheets", "documents"].map(
+  name => "https://www.googleapis.com/auth/" + name,
+);
+
 vi.mock("fs/promises");
 vi.mock("@google-cloud/local-auth");
 vi.mock("googleapis", () => ({
@@ -77,6 +81,50 @@ describe("loadCredentials", () => {
   });
 });
 
+describe("hasCurrentAccess", () => {
+  const saved = { type: "authorized_user", client_id: "id", client_secret: "s", refresh_token: "rt" };
+  beforeEach(() => {
+    vi.resetModules();
+    vi.resetAllMocks();
+    vi.mocked(fs.readFile).mockResolvedValueOnce(JSON.stringify(saved));
+  });
+
+  it("checks the saved token with Google even when the original client file is missing", async () => {
+    vi.mocked(fs.readFile).mockRejectedValueOnce(Object.assign(new Error(), { code: "ENOENT" }));
+    const { google } = await import("googleapis");
+    const getTokenInfo = vi.fn().mockResolvedValue({ scopes: required });
+    vi.mocked(google.auth.fromJSON).mockReturnValue({
+      credentials: {}, getAccessToken: async () => ({ token: "valid" }), getTokenInfo,
+    } as any);
+    const { hasCurrentAccess } = await import("../src/auth.js");
+    expect(await hasCurrentAccess()).toBe(true);
+    expect(getTokenInfo).toHaveBeenCalledWith("valid");
+  });
+
+  it("does not reuse a different OAuth client", async () => {
+    vi.mocked(fs.readFile).mockResolvedValueOnce('{"installed":{"client_id":"other"}}');
+    const { google } = await import("googleapis");
+    const { hasCurrentAccess } = await import("../src/auth.js");
+    expect(await hasCurrentAccess()).toBe(false);
+    expect(google.auth.fromJSON).not.toHaveBeenCalled();
+  });
+
+  it.each(["revoked", "missing Drive"])("requires sign-in for %s access", async (reason) => {
+    vi.mocked(fs.readFile).mockResolvedValueOnce('{"installed":{"client_id":"id"}}');
+    const { google } = await import("googleapis");
+    vi.mocked(google.auth.fromJSON).mockReturnValue({
+      credentials: {},
+      getAccessToken: async () => {
+        if (reason === "revoked") throw new Error("revoked");
+        return { token: "valid" };
+      },
+      getTokenInfo: async () => ({ scopes: required.slice(1) }),
+    } as any);
+    const { hasCurrentAccess } = await import("../src/auth.js");
+    expect(await hasCurrentAccess()).toBe(false);
+  });
+});
+
 describe("runAuthFlow", () => {
   beforeEach(() => {
     vi.resetModules();
@@ -101,10 +149,22 @@ describe("runAuthFlow", () => {
     await expect(runAuthFlow()).rejects.toThrow(/myaccount.google.com/);
   });
 
+  it("preserves the saved sign-in when newly granted access omits Drive", async () => {
+    const { authenticate } = await import("@google-cloud/local-auth");
+    vi.mocked(authenticate).mockResolvedValue({
+      credentials: { refresh_token: "rt", scope: required.slice(1).join(" ") },
+    } as any);
+    vi.mocked(fs.access).mockResolvedValue(undefined);
+    vi.mocked(fs.writeFile).mockClear();
+    const { runAuthFlow } = await import("../src/auth.js");
+    await expect(runAuthFlow()).rejects.toThrow("https://www.googleapis.com/auth/drive");
+    expect(fs.writeFile).not.toHaveBeenCalled();
+  });
+
   it("requests drive, spreadsheets, and documents scopes", async () => {
     const { authenticate } = await import("@google-cloud/local-auth");
     vi.mocked(authenticate).mockResolvedValue({
-      credentials: { access_token: "at", refresh_token: "rt" },
+      credentials: { access_token: "at", refresh_token: "rt", scope: required.join(" ") },
     } as any);
     vi.mocked(fs.access).mockResolvedValue(undefined);
     vi.mocked(fs.readFile).mockResolvedValue(
@@ -116,6 +176,7 @@ describe("runAuthFlow", () => {
     const { runAuthFlow } = await import("../src/auth.js");
     await runAuthFlow();
 
+    expect(fs.writeFile).toHaveBeenCalledWith(expect.any(String), expect.any(String), { mode: 0o600 });
     expect(authenticate).toHaveBeenCalledWith(
       expect.objectContaining({
         scopes: [

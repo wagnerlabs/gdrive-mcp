@@ -53,7 +53,47 @@ export async function saveCredentials(client: OAuth2Client): Promise<void> {
   };
   const filePath = credentialsPath();
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.writeFile(filePath, JSON.stringify(payload, null, 2));
+  await fs.writeFile(filePath, JSON.stringify(payload, null, 2), { mode: 0o600 });
+}
+
+async function verifyScopes(client: OAuth2Client): Promise<void> {
+  let granted = client.credentials.scope?.split(/\s+/);
+  if (!granted) {
+    const { token } = await client.getAccessToken();
+    if (!token) throw new Error("Google did not return an access token.");
+    granted = (await client.getTokenInfo(token)).scopes;
+  }
+  const missing = SCOPES.filter(scope => !granted.includes(scope));
+  if (missing.length) {
+    throw new Error(
+      "Google did not grant all required permissions. Check Google Auth Platform > Data Access " +
+        "and sign in again. Missing permissions include " + missing.join(", ") + ".",
+    );
+  }
+}
+
+// A previous sign-in is useful only if it still works for the selected client
+// and includes the permissions this version of the server needs.
+export async function hasCurrentAccess(): Promise<boolean> {
+  try {
+    const saved: StoredCredentials = JSON.parse(await fs.readFile(credentialsPath(), "utf-8"));
+    if (saved.type !== "authorized_user" || !saved.refresh_token) return false;
+
+    try {
+      const keys = JSON.parse(await fs.readFile(oauthKeyfilePath(), "utf-8"));
+      if ((keys.installed ?? keys.web)?.client_id !== saved.client_id) return false;
+    } catch (err) {
+      // A saved authorized-user file can refresh without the original client JSON.
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") return false;
+    }
+
+    const auth = google.auth.fromJSON(saved) as OAuth2Client;
+    await verifyScopes(auth);
+    return true;
+  } catch {
+    // Don't print OAuth errors or token material to the setup terminal.
+    return false;
+  }
 }
 
 export async function loadCredentials(): Promise<OAuth2Client> {
@@ -81,10 +121,10 @@ export async function runAuthFlow(): Promise<OAuth2Client> {
         "To set up Google Drive API access:\n" +
         "  1. Go to https://console.cloud.google.com/\n" +
         "  2. Create a project (or select an existing one)\n" +
-        "  3. Enable the Google Drive API (APIs & Services > Library)\n" +
-        "  4. Configure the OAuth consent screen (APIs & Services > OAuth consent screen)\n" +
-        "  5. Create an OAuth 2.0 Client ID — type 'Desktop app' (APIs & Services > Credentials)\n" +
-        `  6. Download the JSON and save it as:\n     ${keyfilePath}`,
+        "  3. Check that the Drive, Sheets and Docs APIs are enabled.\n" +
+        "  4. In Google Auth Platform, complete Get started if offered.\n" +
+        "  5. Under Clients, reuse a Desktop client's saved JSON or create a Desktop app and download its JSON immediately.\n" +
+        `  6. Save the JSON at ${keyfilePath} or run ./scripts/install.sh for guided setup.`,
     );
   }
 
@@ -99,6 +139,7 @@ export async function runAuthFlow(): Promise<OAuth2Client> {
         "Revoke access at https://myaccount.google.com/permissions and try again.",
     );
   }
+  await verifyScopes(client);
   await saveCredentials(client);
 
   return client;

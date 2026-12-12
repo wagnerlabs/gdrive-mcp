@@ -210,8 +210,12 @@ pending_migration_records() {
 }
 
 # ---------------------------------------------------------------------------
-# prompt_yes_no -- interactive y/n helper; returns 0 for yes, 1 for no
+# Prompts must read the terminal even when a migration loop redirects stdin.
 # ---------------------------------------------------------------------------
+
+read_prompt() {
+  read -r "$@" < /dev/tty
+}
 
 prompt_yes_no() {
   local prompt="$1"
@@ -229,7 +233,7 @@ prompt_yes_no() {
     printf "%s [y/N] " "$prompt"
   fi
 
-  read -r yn < /dev/tty
+  read_prompt yn || exit 1
   yn="${yn:-$default}"
   [[ "$yn" =~ ^[Yy] ]]
 }
@@ -252,33 +256,64 @@ run_or_dry() {
 
 GCP_PROJECT_ID=""
 
+parse_project_id() {
+  _node -e '
+    let id = process.argv[1].trim();
+    if (id.includes("://")) {
+      let url;
+      try { url = new URL(id); } catch { process.exit(1); }
+      if (url.origin !== "https://console.cloud.google.com") process.exit(1);
+      id = url.searchParams.get("project") || "";
+    }
+    if (!/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(id)) process.exit(1);
+    console.log(id);
+  ' -- "$1"
+}
+
 ask_gcp_project() {
+  local mode="${1:-upgrade}" input url
   if [[ -n "$GCP_PROJECT_ID" ]]; then
     return
   fi
+  info "Paste the Google Cloud Console URL for your project, or enter its Project ID."
+  info "On the Welcome page, copy the Project ID below the project name."
+  info "The ID follows 'project=' in the address bar. The name at the top can be different."
+  if [[ "$mode" == "install" ]]; then
+    info "To create a project, type 'new'."
+    info "Already have a Desktop client JSON? Paste its file path to copy it to $OAUTH_KEYFILE and skip Cloud setup."
+  elif [[ "$mode" == "upgrade" ]]; then
+    info "Press Enter to choose the project manually in the Console."
+  fi
   if [[ "$DRY_RUN" == true ]]; then
-    info "[dry-run] Would prompt for GCP project ID."
+    GCP_PROJECT_ID="example-project-123456"
+    info "[dry-run] Previewing links with example project ID $GCP_PROJECT_ID."
     return
   fi
 
-  printf "\n"
-  info "Enter your Google Cloud project ID (or paste a console URL containing it)."
-  info "Find it at https://console.cloud.google.com/ -- shown in the project selector at the top."
-  printf "  Project ID: "
-  read -r input < /dev/tty
-
-  # Extract project ID from a URL if pasted
-  if [[ "$input" == *"project="* ]]; then
-    GCP_PROJECT_ID=$(printf '%s' "$input" | sed 's/.*project=\([^&]*\).*/\1/')
-  else
-    GCP_PROJECT_ID="$input"
-  fi
-
-  if [[ -z "$GCP_PROJECT_ID" ]]; then
-    warn "No project ID provided. Cloud Console links will not be project-scoped."
-  else
-    success "Using project: $GCP_PROJECT_ID"
-  fi
+  while true; do
+    if [[ "$mode" == "install" ]]; then
+      printf "  Project ID, Console URL, JSON path or 'new' > "
+    else
+      printf "  Project ID or Console URL > "
+    fi
+    read_prompt input || return 1
+    if [[ "$mode" == "install" && "$input" == "new" ]]; then
+      url=$(build_console_url "project_create")
+      info "Create your project at $url"
+      open_url "$url"
+      info "After creation, select the new project and paste its Console URL or Project ID here."
+      mode="created"
+    elif [[ "$mode" == "install" && "$input" != *"://"* && "$input" == *.json* ]]; then
+      if import_oauth_client "$input"; then return; fi
+    elif [[ "$mode" == "upgrade" && -z "$input" ]]; then
+      return 0
+    elif GCP_PROJECT_ID=$(parse_project_id "$input"); then
+      success "Using project ID $GCP_PROJECT_ID"
+      return
+    else
+      warn "Copy the Project ID from the Welcome page or paste a Console URL containing ?project=your-project-id."
+    fi
+  done
 }
 
 build_console_url() {
@@ -294,7 +329,7 @@ build_console_url() {
     console.log(url);
   " "$MANIFEST_JSON" "$link_key" "$api_id")
 
-  if [[ -n "$GCP_PROJECT_ID" ]]; then
+  if [[ "$link_key" != "project_create" && -n "$GCP_PROJECT_ID" ]]; then
     if [[ "$url" == *"?"* ]]; then
       url="${url}&project=${GCP_PROJECT_ID}"
     else
@@ -323,7 +358,7 @@ wait_for_enter() {
   fi
   local msg="${1:-Press Enter to continue...}"
   printf "\n  ${BOLD}%s${RESET} " "$msg"
-  read -r < /dev/tty
+  read_prompt
 }
 
 # ---------------------------------------------------------------------------
